@@ -33,7 +33,7 @@ export async function handleGetScriptLogs(
 	const limit = Math.min(Math.max(rawLimit ?? 50, 1), 200);
 
 	// Build SELECT with Script info joined for complete visibility
-	let sql = `SELECT TO_CHAR(sn.date, 'YYYY-MM-DD HH24:MI:SS') AS date, sn.type, sn.title, sn.detail, s.scriptid AS scriptScriptId, s.name AS scriptName FROM ScriptNote AS sn LEFT JOIN Script AS s ON sn.scripttype = s.id`;
+	let sql = `SELECT TO_CHAR(sn.date, 'YYYY-MM-DD HH24:MI:SS') AS date, sn.type, sn.title, sn.detail, s.scriptid AS script_script_id, s.name AS script_name FROM ScriptNote AS sn LEFT JOIN Script AS s ON sn.scripttype = s.id`;
 
 	// Build WHERE clauses with OWASP input validation & sanitization
 	const conditions: string[] = [];
@@ -183,7 +183,8 @@ export async function handleGetScriptLogs(
 		if (latest) {
 			diagnosticSummary = {
 				errorCount: errors.length,
-				latestScript: latest.scriptScriptId || latest.scriptName || "Unknown",
+				latestScript:
+					latest.script_script_id || latest.script_name || "Unknown",
 				latestTimestamp: latest.date,
 				latestTitle: latest.title,
 				latestDetailSnippet: String(latest.detail || "").slice(0, 200),
@@ -240,7 +241,9 @@ export async function handleGetScriptLogs(
 		for (const row of data) {
 			const date = String(row.date || "").trim();
 			const type = String(row.type || "").trim();
-			const script = String(row.scriptScriptId || row.scriptName || "-").trim();
+			const script = String(
+				row.script_script_id || row.script_name || "-",
+			).trim();
 			const title = String(row.title || "-")
 				.replace(/\|/g, "\\|")
 				.replace(/[\r\n]+/g, " ")

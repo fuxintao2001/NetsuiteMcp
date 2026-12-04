@@ -17,6 +17,7 @@ import {
 	IsExpr,
 	JoinExpr,
 	LiteralExpr,
+	NeqExpr,
 	ParenExpr,
 	SelectExpr,
 	StarExpr,
@@ -89,7 +90,7 @@ function hasMainlineFilterInAst(ctx: QueryContext): boolean {
 		];
 
 		for (const scope of filterScopes) {
-			for (const eq of scope.findAll(EqExpr)) {
+			for (const eq of [...scope.findAll(EqExpr), ...scope.findAll(NeqExpr)]) {
 				const left = eq.args.this as Expression | undefined;
 				const right = eq.args.expression as Expression | undefined;
 				if (
@@ -99,8 +100,9 @@ function hasMainlineFilterInAst(ctx: QueryContext): boolean {
 					return true;
 				}
 				if (
-					isColumnNamed(left, uniqueKeySet) ||
-					isColumnNamed(right, uniqueKeySet)
+					eq instanceof EqExpr &&
+					(isColumnNamed(left, uniqueKeySet) ||
+						isColumnNamed(right, uniqueKeySet))
 				) {
 					return true;
 				}

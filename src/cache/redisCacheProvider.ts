@@ -20,15 +20,25 @@ export class RedisCacheProvider implements CacheProvider {
 		if (this.isMock) return;
 		if (this.redis) return;
 		console.error(`🔌 Connecting to Redis at ${this.redisUrl}...`);
-		this.redis = new Redis(this.redisUrl, {
+		const client = new Redis(this.redisUrl, {
 			lazyConnect: true,
+			connectTimeout: 2000,
 			maxRetriesPerRequest: 3,
+			retryStrategy: (times) =>
+				times > 3 ? null : Math.min(times * 200, 1000),
 		});
-		this.redis.on("error", (err) => {
+		client.on("error", (err) => {
 			console.error("⚠️ [Redis Error]", err);
 		});
-		await this.redis.connect();
-		console.error("✅ Connected to Redis successfully");
+		try {
+			await client.connect();
+			this.redis = client;
+			console.error("✅ Connected to Redis successfully");
+		} catch (err) {
+			client.disconnect();
+			this.redis = null;
+			throw err;
+		}
 	}
 
 	async disconnect(): Promise<void> {
@@ -112,9 +122,10 @@ export class RedisCacheProvider implements CacheProvider {
 	}
 
 	async getStats(): Promise<CacheStats> {
-		const connected = this.redis !== null;
+		const connected =
+			this.redis !== null && (this.isMock || this.redis.status === "ready");
 		let keyCount = 0;
-		if (this.redis) {
+		if (connected && this.redis) {
 			try {
 				let cursor = "0";
 				do {

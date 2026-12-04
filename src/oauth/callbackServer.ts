@@ -1,4 +1,5 @@
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 
 function escapeHtml(str: string): string {
 	return str.replace(/[&<>"']/g, (m) => {
@@ -31,6 +32,14 @@ export class CallbackServer {
 	}
 
 	/**
+	 * Get the actual bound port (useful when started with port 0).
+	 */
+	getPort(): number {
+		const addr = this.server?.address() as AddressInfo | null | undefined;
+		return addr && typeof addr.port === "number" ? addr.port : this.port;
+	}
+
+	/**
 	 * Start HTTP server and wait for OAuth callback.
 	 * Resolves on successful token exchange, rejects on error or timeout.
 	 */
@@ -38,6 +47,7 @@ export class CallbackServer {
 		expectedState: string,
 		onCodeReceived: (code: string) => Promise<void>,
 		timeoutMs = 5 * 60 * 1000,
+		onListening?: () => Promise<void> | void,
 	): Promise<void> {
 		return new Promise<void>((resolve, reject) => {
 			let settled = false;
@@ -80,8 +90,16 @@ export class CallbackServer {
 			// Bind strictly to 127.0.0.1 loopback to prevent LAN exposure
 			this.server.listen(this.port, "127.0.0.1", () => {
 				console.error(
-					`🌐 OAuth callback server listening strictly on http://127.0.0.1:${this.port}`,
+					`🌐 OAuth callback server listening strictly on http://127.0.0.1:${this.getPort()}`,
 				);
+				if (onListening) {
+					Promise.resolve(onListening()).catch((err: unknown) => {
+						settle(
+							"reject",
+							err instanceof Error ? err : new Error(String(err)),
+						);
+					});
+				}
 			});
 
 			// Authentication timeout

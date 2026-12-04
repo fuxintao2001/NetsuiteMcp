@@ -372,6 +372,7 @@ export function assertNoMcpError(result: unknown): void {
 
 	let payload: unknown = result;
 	const resObj = result as Record<string, unknown>;
+	const hasWrapperError = resObj.isError === true;
 
 	if (Array.isArray(resObj.content)) {
 		const first = (resObj.content as Array<{ text?: string }>)[0];
@@ -379,16 +380,23 @@ export function assertNoMcpError(result: unknown): void {
 			try {
 				payload = JSON.parse(first.text);
 			} catch {
-				// not JSON text
+				payload = first.text;
 			}
 		}
 	}
 
 	if (payload && typeof payload === "object") {
 		const pObj = payload as Record<string, unknown>;
-		if (pObj.isError === true || pObj.error || pObj.success === false) {
+		if (
+			hasWrapperError ||
+			pObj.isError === true ||
+			pObj.error ||
+			pObj.success === false
+		) {
 			const errMsg = String(pObj.error || pObj.message || JSON.stringify(pObj));
 			throw new Error(errMsg);
 		}
+	} else if (hasWrapperError) {
+		throw new Error(String(payload || "Unknown MCP tool error"));
 	}
 }

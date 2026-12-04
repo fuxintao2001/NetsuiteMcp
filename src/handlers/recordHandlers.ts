@@ -5,6 +5,9 @@ import type { OAuthManager } from "../oauth/manager.js";
 import {
 	cleanRecordPayload,
 	formatMetadataToCompactMarkdown,
+	formatRecordFieldValue,
+	isEmptyNetSuiteCollection,
+	sanitizeMarkdownCell,
 } from "../utils/contextSlimmer.js";
 import { isSandboxAccount } from "../utils/environment.js";
 import { assertNoMcpError, isPermissionError } from "../utils/errors.js";
@@ -30,6 +33,7 @@ interface RecordInspectOptions {
 	linesMode: "all" | "summary";
 	maxLines?: number | undefined;
 	lineFields?: string[] | undefined;
+	fields?: string | string[] | undefined;
 	format: "markdown" | "compact_json";
 }
 
@@ -40,15 +44,34 @@ const TRANSACTION_TYPE_MAP: Record<string, string> = {
 	estimate: "Estimate",
 	opportunity: "Opprtnty",
 	customerpayment: "CustPymt",
+	customerrefund: "CustRfnd",
+	customerdeposit: "CustDep",
 	vendorbill: "VendBill",
 	vendorpayment: "VendPymt",
+	vendorcredit: "VendCred",
 	creditmemo: "CustCred",
 	itemfulfillment: "ItemShip",
 	itemreceipt: "ItemRcpt",
 	returnauthorization: "RtnAuth",
+	vendorreturnauthorization: "VendAuth",
 	journalentry: "Journal",
 	transferorder: "TrnfrOrd",
+	cashsale: "CashSale",
+	cashrefund: "CashRfnd",
+	deposit: "Deposit",
+	check: "Check",
+	inventoryadjustment: "InvAdjst",
+	inventorytransfer: "InvTrnfr",
+	workorder: "WorkOrd",
+	assemblybuild: "Build",
+	assemblyunbuild: "Unbuild",
+	expensereport: "ExpRept",
 };
+
+const TRANSACTION_RECORD_TYPES = new Set([
+	"transaction",
+	...Object.keys(TRANSACTION_TYPE_MAP),
+]);
 
 function getTransactionTypeFilter(recType: string): string {
 	if (recType === "transaction") return "";
@@ -96,23 +119,7 @@ export async function resolveNaturalKeysBatch(
 	if (safeKeys.length === 0 || !recordType) return resultMap;
 
 	const recType = recordType.toLowerCase().trim();
-	const isTransaction = [
-		"salesorder",
-		"invoice",
-		"purchaseorder",
-		"estimate",
-		"opportunity",
-		"customerpayment",
-		"vendorbill",
-		"vendorpayment",
-		"creditmemo",
-		"itemfulfillment",
-		"itemreceipt",
-		"returnauthorization",
-		"journalentry",
-		"transferorder",
-		"transaction",
-	].includes(recType);
+	const isTransaction = TRANSACTION_RECORD_TYPES.has(recType);
 
 	if (isTransaction) {
 		try {
@@ -395,7 +402,8 @@ async function inspectSingleRecord(
 	resolveRectype: (type: string) => number | null | Promise<number | null>,
 	preResolved?: { id: string; recordType?: string | undefined },
 ): Promise<ToolResponse> {
-	const { includeSublists, linesMode, maxLines, lineFields, format } = options;
+	const { includeSublists, linesMode, maxLines, lineFields, fields, format } =
+		options;
 	let targetId = rawId.trim();
 
 	// Auto-resolve document number (tranid) to numeric internal ID if needed
@@ -420,12 +428,26 @@ async function inspectSingleRecord(
 		}
 	}
 
+	const normalizedFields = Array.isArray(fields)
+		? fields
+				.map((f) => f.trim())
+				.filter(Boolean)
+				.join(",")
+		: typeof fields === "string"
+			? fields
+					.split(",")
+					.map((f) => f.trim())
+					.filter(Boolean)
+					.join(",")
+			: "";
+
 	// Fetch record from NetSuite API
 	let rawRecord: unknown;
 	try {
 		rawRecord = await mcpTools.executeTool("ns_getRecord", {
 			recordType,
 			recordId: targetId,
+			...(normalizedFields ? { fields: normalizedFields } : {}),
 		});
 	} catch (err: unknown) {
 		const msg = err instanceof Error ? err.message : String(err);
@@ -469,7 +491,14 @@ async function inspectSingleRecord(
 	const customFalseFlags: string[] = [];
 
 	for (const [key, val] of Object.entries(recordData)) {
-		if (val === null || val === undefined || val === "") continue;
+		if (
+			val === null ||
+			val === undefined ||
+			val === "" ||
+			isEmptyNetSuiteCollection(val)
+		) {
+			continue;
+		}
 
 		const isFalseFlag = val === false || val === "F";
 		const lowerKey = key.toLowerCase();
@@ -580,9 +609,7 @@ async function inspectSingleRecord(
 	if (Object.keys(systemFields).length > 0) {
 		md += `| Field ID | Value |\n|:---|:---|\n`;
 		for (const [k, v] of Object.entries(systemFields)) {
-			const displayVal =
-				typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
-			md += `| \`${k}\` | ${displayVal.replace(/\|/g, "\\|").replace(/\n/g, " ")} |\n`;
+			md += `| \`${k}\` | ${formatRecordFieldValue(v)} |\n`;
 		}
 	} else {
 		md += `*(No populated system fields)*\n`;
@@ -593,9 +620,7 @@ async function inspectSingleRecord(
 		md += `\n### 🏷️ Custom Fields (Tenant Extensions)\n`;
 		md += `| Field ID | Value |\n|:---|:---|\n`;
 		for (const [k, v] of Object.entries(customFields)) {
-			const displayVal =
-				typeof v === "object" && v !== null ? JSON.stringify(v) : String(v);
-			md += `| \`${k}\` | ${displayVal.replace(/\|/g, "\\|").replace(/\n/g, " ")} |\n`;
+			md += `| \`${k}\` | ${formatRecordFieldValue(v)} |\n`;
 		}
 	}
 
@@ -619,12 +644,15 @@ async function inspectSingleRecord(
 			md += `| \`${sublistName}\` | ${info.count} |\n`;
 		}
 	} else if (includeSublists && Object.keys(sublistsDetail).length > 0) {
-		md += `\n### 📦 Sublists & Line Details\n`;
-		for (const [sublistName, rows] of Object.entries(sublistsDetail)) {
-			const totalCount = sublistsSummary[sublistName]?.count ?? rows.length;
-			const isTruncated = totalCount > rows.length;
-			md += `#### 🔹 Sublist: \`${sublistName}\` (Showing ${rows.length} of ${totalCount} lines${isTruncated ? " — TRUNCATED" : ""})\n\n`;
-			if (rows.length > 0) {
+		const nonEmptySublists = Object.entries(sublistsDetail).filter(
+			([, rows]) => rows.length > 0,
+		);
+		if (nonEmptySublists.length > 0) {
+			md += `\n### 📦 Sublists & Line Details\n`;
+			for (const [sublistName, rows] of nonEmptySublists) {
+				const totalCount = sublistsSummary[sublistName]?.count ?? rows.length;
+				const isTruncated = totalCount > rows.length;
+				md += `#### 🔹 Sublist: \`${sublistName}\` (Showing ${rows.length} of ${totalCount} lines${isTruncated ? " — TRUNCATED" : ""})\n\n`;
 				const headerSet = new Set<string>();
 				for (const r of rows) {
 					for (const k of Object.keys(r)) {
@@ -633,16 +661,10 @@ async function inspectSingleRecord(
 				}
 				const headers = Array.from(headerSet);
 				if (headers.length > 0) {
-					md += `| ${headers.join(" | ")} |\n`;
+					md += `| ${headers.map((h) => sanitizeMarkdownCell(h)).join(" | ")} |\n`;
 					md += `| ${headers.map(() => "---").join(" | ")} |\n`;
 					for (const r of rows) {
-						md += `| ${headers
-							.map((h) =>
-								String(r[h] ?? "")
-									.replace(/\|/g, "\\|")
-									.replace(/\n/g, " "),
-							)
-							.join(" | ")} |\n`;
+						md += `| ${headers.map((h) => formatRecordFieldValue(r[h])).join(" | ")} |\n`;
 					}
 					md += "\n";
 				}
@@ -668,7 +690,7 @@ async function inspectSingleRecord(
  * Integrates natural key resolution, structured field grouping, empty pruning, and active UI links.
  */
 export async function handleGetRecord(
-	args: GetRecordArgs,
+	args: GetRecordArgs & { fields?: string | string[] | undefined },
 	mcpTools: NetSuiteMCPTools,
 	oauthManager: OAuthManager,
 	resolveRectype: (type: string) => number | null | Promise<number | null>,
@@ -681,6 +703,7 @@ export async function handleGetRecord(
 		linesMode,
 		maxLines,
 		lineFields,
+		fields,
 		format,
 	} = args;
 
@@ -712,6 +735,7 @@ export async function handleGetRecord(
 		linesMode,
 		maxLines,
 		lineFields,
+		fields,
 		format,
 	};
 
@@ -795,7 +819,6 @@ export async function handleGetRecord(
 async function inspectSingleTableMetadata(
 	table: string,
 	keyword: string | undefined,
-	_source: "auto" | "offline" | "remote",
 	mcpTools: NetSuiteMCPTools,
 	refresh = false,
 ): Promise<ToolResponse> {
@@ -806,6 +829,7 @@ async function inspectSingleTableMetadata(
 		const sqlMeta = await mcpTools.executeTool("ns_getSuiteQLMetadata", {
 			recordType: table,
 		});
+		assertNoMcpError(sqlMeta);
 		const formatted = formatMetadataToCompactMarkdown(sqlMeta, keyword);
 
 		// If keyword was filtered and yielded no rows (only table header and divider returned):
@@ -848,7 +872,7 @@ export async function handleGetMetadata(
 	args: GetMetadataArgs,
 	mcpTools: NetSuiteMCPTools,
 ): Promise<ToolResponse> {
-	const { table, tables, keyword, source = "auto", refresh = false } = args;
+	const { table, tables, keyword, refresh = false } = args;
 
 	const targetTables: string[] = [];
 	if (Array.isArray(tables) && tables.length > 0) {
@@ -872,7 +896,6 @@ export async function handleGetMetadata(
 		return inspectSingleTableMetadata(
 			targetTables[0],
 			keyword,
-			source,
 			mcpTools,
 			refresh,
 		);
@@ -883,7 +906,6 @@ export async function handleGetMetadata(
 			const res = await inspectSingleTableMetadata(
 				tbl,
 				keyword,
-				source,
 				mcpTools,
 				refresh,
 			);
@@ -908,37 +930,6 @@ export async function handleGetMetadata(
 
 	return textResult(combinedMd.trim(), failCount === parallelResults.length);
 }
-
-const TRANSACTION_RECORD_TYPES = new Set([
-	"transaction",
-	"salesorder",
-	"invoice",
-	"itemfulfillment",
-	"itemreceipt",
-	"purchaseorder",
-	"cashsale",
-	"cashrefund",
-	"creditmemo",
-	"vendorbill",
-	"vendorpayment",
-	"vendorcredit",
-	"customerpayment",
-	"customerrefund",
-	"customerdeposit",
-	"deposit",
-	"check",
-	"estimate",
-	"opportunity",
-	"journalentry",
-	"inventoryadjustment",
-	"inventorytransfer",
-	"transferorder",
-	"returnauthorization",
-	"vendorreturnauthorization",
-	"workorder",
-	"assemblybuild",
-	"assemblyunbuild",
-]);
 
 const ENTITY_RECORD_TYPES = new Set([
 	"entity",
@@ -1034,15 +1025,21 @@ async function inspectSingleRecordSystemNotes(
 	md += `| Timestamp | Author | Role | Field | Old Value | New Value |\n|:---|:---|:---|:---|:---|:---|\n`;
 
 	for (const r of rows) {
-		const author = r.author_name || r.author_id || "System";
-		const role = r.role_name || "-";
-		const field = r.field || "-";
+		const author = sanitizeMarkdownCell(
+			String(r.author_name || r.author_id || "System"),
+		);
+		const role = sanitizeMarkdownCell(String(r.role_name || "-"));
+		const field = sanitizeMarkdownCell(String(r.field || "-"));
 		const rawOld =
 			r.oldvalue !== null && r.oldvalue !== undefined ? String(r.oldvalue) : "";
-		const oldVal = rawOld.length > 60 ? `${rawOld.slice(0, 57)}...` : rawOld;
+		const cleanOld = sanitizeMarkdownCell(rawOld);
+		const oldVal =
+			cleanOld.length > 60 ? `${cleanOld.slice(0, 57)}...` : cleanOld;
 		const rawNew =
 			r.newvalue !== null && r.newvalue !== undefined ? String(r.newvalue) : "";
-		const newVal = rawNew.length > 60 ? `${rawNew.slice(0, 57)}...` : rawNew;
+		const cleanNew = sanitizeMarkdownCell(rawNew);
+		const newVal =
+			cleanNew.length > 60 ? `${cleanNew.slice(0, 57)}...` : cleanNew;
 		md += `| ${r.date} | ${author} | ${role} | \`${field}\` | ${oldVal} | ${newVal} |\n`;
 	}
 
@@ -1154,8 +1151,7 @@ export async function handleCreateRecord(
 	try {
 		rawResult = await mcpTools.executeTool("ns_createRecord", {
 			recordType,
-			...recordPayload,
-			record: recordPayload,
+			data: JSON.stringify(recordPayload),
 		});
 	} catch (err: unknown) {
 		const msg = err instanceof Error ? err.message : String(err);
@@ -1180,7 +1176,14 @@ export async function handleCreateRecord(
 	}
 
 	const cleaned = cleanRecordPayload(unwrapped);
-	const targetId = unwrapped?.id != null ? String(unwrapped.id) : "";
+	const dataObj =
+		unwrapped?.data &&
+		typeof unwrapped.data === "object" &&
+		!Array.isArray(unwrapped.data)
+			? (unwrapped.data as Record<string, unknown>)
+			: undefined;
+	const rawCreatedId = unwrapped?.id ?? unwrapped?.recordId ?? dataObj?.id;
+	const targetId = rawCreatedId != null ? String(rawCreatedId) : "";
 
 	let md = `## ✅ NetSuite Record Created: \`${recordType}\`${targetId ? ` (ID: \`${targetId}\`)` : ""}\n\n`;
 	md += `\`\`\`json\n${JSON.stringify(cleaned, null, 2)}\n\`\`\`\n`;
@@ -1250,9 +1253,7 @@ export async function handleUpdateRecord(
 		rawResult = await mcpTools.executeTool("ns_updateRecord", {
 			recordType,
 			recordId: targetId,
-			id: targetId,
-			...recordPayload,
-			record: recordPayload,
+			data: JSON.stringify(recordPayload),
 		});
 	} catch (err: unknown) {
 		const msg = err instanceof Error ? err.message : String(err);

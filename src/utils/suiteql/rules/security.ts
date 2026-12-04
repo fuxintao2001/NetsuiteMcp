@@ -73,19 +73,19 @@ export const securityRules: SuiteQLRule[] = [
 		category: "security",
 		severity: "error",
 		validate(ctx) {
-			const hasMutationAst =
-				ctx.asts.length > 0 &&
-				ctx.asts.some(
-					(ast) => !(ast instanceof SelectExpr) && !(ast instanceof UnionExpr),
-				);
+			const isMutation =
+				ctx.asts.length > 0
+					? ctx.asts.some(
+							(ast) =>
+								!(ast instanceof SelectExpr) && !(ast instanceof UnionExpr),
+						)
+					: ctx.tokens.some((tok) => {
+							const tokenType = String(tok.tokenType).toLowerCase();
+							if (tokenType === "string") return false;
+							return DISALLOWED_MUTATION_KEYWORDS.has(tok.text.toLowerCase());
+						});
 
-			const hasMutationToken = ctx.tokens.some((tok) => {
-				const tokenType = String(tok.tokenType).toLowerCase();
-				if (tokenType === "string") return false;
-				return DISALLOWED_MUTATION_KEYWORDS.has(tok.text.toLowerCase());
-			});
-
-			if (hasMutationAst || hasMutationToken) {
+			if (isMutation) {
 				return {
 					ruleId: "sec-read-only-only",
 					ruleName: "Disallow Mutation & DDL Statements",

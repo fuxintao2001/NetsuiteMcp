@@ -1,56 +1,6 @@
 /**
- * Metadata & SuiteQL Field Mapping Utilities
+ * Metadata & SuiteQL Table Catalog Utilities
  */
-
-export interface JsonSchemaProperty {
-	title?: string;
-	type: string;
-	format?: string;
-	description?: string;
-	nullable?: boolean;
-	properties?: Record<string, JsonSchemaProperty>;
-}
-
-/**
- * Maps a NetSuite field type string (e.g., 'CHECKBOX', 'CURRENCY', 'SELECT')
- * to standard JSON Schema property definitions.
- */
-export function mapFieldType(
-	fieldType: string | undefined,
-): JsonSchemaProperty {
-	const type = (fieldType || "TEXT").toUpperCase().trim();
-
-	if (type === "CHECKBOX" || type === "BOOLEAN") {
-		return { type: "boolean" };
-	}
-	if (type === "INTEGER") {
-		return { type: "integer" };
-	}
-	if (
-		type === "FLOAT" ||
-		type === "DOUBLE" ||
-		type === "CURRENCY" ||
-		type === "PERCENT"
-	) {
-		return { type: "number", format: "double" };
-	}
-	if (type === "DATE") {
-		return { type: "string", format: "date" };
-	}
-	if (type === "DATETIME" || type === "DATE-TIME") {
-		return { type: "string", format: "date-time" };
-	}
-	if (type === "SELECT" || type === "MULTISELECT" || type === "RECORD") {
-		return {
-			type: "object",
-			properties: {
-				id: { title: "Internal identifier", type: "string" },
-				refName: { title: "Reference Name", type: "string" },
-			},
-		};
-	}
-	return { type: "string" };
-}
 
 /**
  * Sanitizes a script ID for use in SuiteQL queries to prevent SQL injection.
@@ -62,17 +12,6 @@ function sanitizeScriptId(scriptId: string): string {
 		throw new Error(`Invalid script ID format: "${scriptId}"`);
 	}
 	return sanitized;
-}
-
-/**
- * Sanitizes an integer ID (e.g. rectype or internalId) for use in SuiteQL queries.
- */
-export function sanitizeIntegerId(id: unknown): number {
-	const parsed = typeof id === "number" ? id : Number.parseInt(String(id), 10);
-	if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0) {
-		throw new Error(`Invalid numeric ID format: "${String(id)}"`);
-	}
-	return parsed;
 }
 
 /**
@@ -739,7 +678,7 @@ export function formatTableCatalogMarkdown(
 	searchKeyword?: string,
 ): string {
 	if (entries.length === 0) {
-		return `⚠️ No matching NetSuite SuiteQL tables found for keyword "${searchKeyword}".\n\n💡 Tip: Call \`ns_getSuiteQLMetadata({ recordType: 'your_table_name' })\` to inspect any specific standard table or custom record (e.g. \`customrecord_...\`).`;
+		return `⚠️ No matching NetSuite SuiteQL tables found for keyword "${searchKeyword}".\n\n💡 Tip: Call \`netsuite_get_metadata({ table: 'your_table_name' })\` to inspect any specific standard table or custom record (e.g. \`customrecord_...\`).`;
 	}
 
 	const header = searchKeyword
@@ -748,7 +687,7 @@ export function formatTableCatalogMarkdown(
 
 	let md = `${header}\n\n`;
 	md +=
-		"> 💡 **Tip:** To view exact field definitions and types for any table, call: `ns_getSuiteQLMetadata({ recordType: 'tableName' })`.\n\n";
+		"> 💡 **Tip:** To view exact field definitions and types for any table, call: `netsuite_get_metadata({ table: 'tableName' })`.\n\n";
 	md +=
 		"| Table Name | Business Domain | Key Fields | Description & Best Practice |\n";
 	md += "|---|---|---|---|\n";

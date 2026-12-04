@@ -55,9 +55,8 @@ class NetSuiteMCPServer {
 	private readonly oauthManager: OAuthManager;
 	private readonly mcpTools: NetSuiteMCPTools;
 	private readonly cacheProvider: RedisCacheProvider;
-	private readonly tieredCacheProvider: TieredCacheProvider;
+	private tieredCacheProvider: TieredCacheProvider;
 	private readonly server: Server;
-	private isAuthenticated = false;
 	private isShuttingDown = false;
 
 	constructor() {
@@ -97,7 +96,9 @@ class NetSuiteMCPServer {
 			{ name: SERVER_NAME, version: SERVER_VERSION },
 			{
 				capabilities: {
-					tools: {},
+					tools: {
+						listChanged: true,
+					},
 				},
 			},
 		);
@@ -151,11 +152,13 @@ class NetSuiteMCPServer {
 		try {
 			console.error("\n🔐 Starting NetSuite authentication...");
 			await this.oauthManager.startAuthFlow({ accountId, clientId });
-			this.isAuthenticated = true;
 			await this.mcpTools.clearCache();
 
 			// Start proactive token refresh
 			this.oauthManager.startProactiveRefresh();
+
+			// Notify MCP client that Sandbox/Production tools may now be available
+			await this.server.sendToolListChanged().catch(() => {});
 
 			// Background: fetch custom record mappings then prefetch common metadata
 			this.backgroundPrefetch();
@@ -171,7 +174,7 @@ class NetSuiteMCPServer {
 		try {
 			await this.oauthManager.clearSession();
 			await this.mcpTools.clearCache();
-			this.isAuthenticated = false;
+			await this.server.sendToolListChanged().catch(() => {});
 			return textResult("✅ Successfully logged out from NetSuite!");
 		} catch (error: unknown) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -242,31 +245,7 @@ class NetSuiteMCPServer {
 		})();
 	}
 
-	// -------------------------------------------------------------------------
-	// Server startup
-	// -------------------------------------------------------------------------
-
-	async start(): Promise<void> {
-		logger.info("NetSuite MCP Server starting...");
-
-		// Connect to Redis with graceful degradation to NoOpCacheProvider
-		try {
-			await this.tieredCacheProvider.connect();
-			// Initialize Redis lock provider now that Redis is connected
-			const lockProvider = this.cacheProvider.createLockProvider();
-			if (lockProvider) {
-				this.oauthManager.setLockProvider(lockProvider);
-				logger.info("Redis distributed lock provider initialized");
-			}
-		} catch (err) {
-			logger.warn(
-				{ err },
-				"Failed to connect to Redis on startup. Running in degraded no-cache mode.",
-			);
-			cacheService.configure(new NoOpCacheProvider());
-		}
-
-		// Load custom record mappings cache from storage after cache provider is ready
+	private async bootstrapSessionAndCache(): Promise<void> {
 		try {
 			await this.mcpTools.loadCustomRecordMappingsCache();
 		} catch (err: unknown) {
@@ -274,22 +253,26 @@ class NetSuiteMCPServer {
 			logger.warn(`Failed to load custom record mappings cache: ${msg}`);
 		}
 
-		// Check for existing authentication and log diagnostics
-		this.isAuthenticated = await this.oauthManager.hasValidSession();
-		if (!this.isAuthenticated) {
-			try {
+		let authenticated = false;
+		try {
+			const hadSessionBefore = await this.oauthManager.getSessionDiagnostics();
+			authenticated = await this.oauthManager.hasValidSession();
+			if (!authenticated) {
 				logger.info(
-					"Session expired or unauthenticated on startup. Attempting auto-recovery...",
+					"Session expired or unauthenticated on startup. Attempting background auto-recovery...",
 				);
 				await this.oauthManager.tryAutoRecover(2);
-				this.isAuthenticated = await this.oauthManager.hasValidSession();
-				if (this.isAuthenticated) {
-					logger.info("✅ Auto-recovery on startup succeeded!");
+				authenticated = await this.oauthManager.hasValidSession();
+				if (authenticated) {
+					logger.info("✅ Background auto-recovery succeeded!");
 				}
-			} catch (err: unknown) {
-				const message = err instanceof Error ? err.message : String(err);
-				logger.warn(`Startup auto-recovery skipped/failed: ${message}`);
 			}
+			if (authenticated && !hadSessionBefore.authenticated) {
+				await this.server.sendToolListChanged().catch(() => {});
+			}
+		} catch (err: unknown) {
+			const message = err instanceof Error ? err.message : String(err);
+			logger.warn(`Startup auto-recovery skipped/failed: ${message}`);
 		}
 
 		const sessionDiag = await this.oauthManager.getSessionDiagnostics();
@@ -303,21 +286,49 @@ class NetSuiteMCPServer {
 			);
 		}
 
+		if (authenticated) {
+			this.backgroundPrefetch();
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Server startup
+	// -------------------------------------------------------------------------
+
+	async start(): Promise<void> {
+		logger.info("NetSuite MCP Server starting...");
+
+		// Connect to Redis with graceful degradation to L1-only TieredCacheProvider(NoOpCacheProvider)
+		try {
+			await this.tieredCacheProvider.connect();
+			const lockProvider = this.cacheProvider.createLockProvider();
+			if (lockProvider) {
+				this.oauthManager.setLockProvider(lockProvider);
+				logger.info("Redis distributed lock provider initialized");
+			}
+		} catch (err) {
+			logger.warn(
+				{ err },
+				"Failed to connect to Redis on startup. Retaining L1 in-memory LRU cache without Redis L2.",
+			);
+			this.tieredCacheProvider = new TieredCacheProvider(
+				new NoOpCacheProvider(),
+			);
+			cacheService.configure(this.tieredCacheProvider);
+		}
+
 		// Register handlers BEFORE connecting (prevents race condition)
 		this.setupHandlers();
 
-		// Connect stdio transport
+		// Connect stdio transport immediately so client initialization never blocks on network recovery
 		const transport = new StdioServerTransport();
 		await this.server.connect(transport);
 
-		// ALWAYS start proactive refresh scheduler — it will self-heal even if
-		// the current session is invalid by attempting auto-recovery on tick
+		// ALWAYS start proactive refresh scheduler — it will self-heal on tick
 		this.oauthManager.startProactiveRefresh();
 
-		// If already authenticated, start background prefetch
-		if (this.isAuthenticated) {
-			this.backgroundPrefetch();
-		}
+		// Run session recovery & cache prefetch in background without blocking MCP handshake
+		void this.bootstrapSessionAndCache();
 
 		logger.info("NetSuite MCP Server ready!");
 	}

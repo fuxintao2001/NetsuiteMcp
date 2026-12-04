@@ -1,18 +1,11 @@
 import { randomUUID } from "node:crypto";
-import fs from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import pLimit from "p-limit";
 import { cacheService } from "../cache/cache.js";
 import type { OAuthManager } from "../oauth/manager.js";
-import {
-	formatNetSuiteAccountHost,
-	getSkillsDir,
-} from "../utils/environment.js";
-import { parseNetSuiteError } from "../utils/errors.js";
+import { formatNetSuiteAccountHost } from "../utils/environment.js";
+import { assertNoMcpError, parseNetSuiteError } from "../utils/errors.js";
 import { httpClient } from "../utils/httpClient.js";
 import { createLogger } from "../utils/logger.js";
-import { type JsonSchemaProperty, mapFieldType } from "../utils/metadata.js";
 import { retryWithBackoff } from "../utils/resilience.js";
 import {
 	assertValidSuiteQL,
@@ -20,18 +13,6 @@ import {
 } from "../utils/suiteqlGuard.js";
 
 const logger = createLogger("mcp");
-
-interface RecordFieldInfo {
-	internalId?: string;
-	label?: string;
-	required?: string;
-	help?: string;
-	type?: string;
-}
-
-interface LocalRecordInfo {
-	fields?: RecordFieldInfo[];
-}
 
 /**
  * NetSuite MCP Tools Client
@@ -48,7 +29,6 @@ export class NetSuiteMCPTools {
 	private readonly oauthManager: OAuthManager;
 	customRecordMappings: Map<string, number> = new Map();
 	hasFetchedMappings = false;
-	private hasSeededFromDisk = false;
 
 	private netsuiteLimiter = pLimit(5);
 
@@ -143,37 +123,28 @@ export class NetSuiteMCPTools {
 				arguments: parameters,
 			});
 		} catch (error: unknown) {
-			// --- Self-healing: invalidate metadata cache for referenced tables on SuiteQL error ---
 			if (toolName === "ns_runCustomSuiteQL" && accountId) {
-				const sqlQuery = (parameters.sqlQuery ||
-					parameters.query ||
-					"") as string;
-				const tableNames = extractReferencedTables(sqlQuery);
-				for (const table of tableNames) {
-					try {
-						await cacheService.delete(
-							accountId,
-							`ns_getSuiteQLMetadata_${table}`,
-						);
-						await cacheService.delete(
-							accountId,
-							`ns_getRecordTypeMetadata_${table}`,
-						);
-					} catch {
-						/* cache cleanup is non-fatal */
-					}
-				}
-				if (tableNames.length > 0) {
-					logger.warn(
-						`[Self-heal] Invalidated metadata cache for: ${tableNames.join(", ")}`,
-					);
-				}
+				await this.invalidateSuiteQLTableMetadata(
+					accountId,
+					String(parameters.sqlQuery || parameters.query || ""),
+				);
 			}
 			throw error;
 		}
 
 		if (result === undefined) {
 			throw new Error(`Tool '${toolName}' returned no result`);
+		}
+
+		if (toolName === "ns_runCustomSuiteQL" && accountId) {
+			try {
+				assertNoMcpError(result);
+			} catch {
+				await this.invalidateSuiteQLTableMetadata(
+					accountId,
+					String(parameters.sqlQuery || parameters.query || ""),
+				);
+			}
 		}
 
 		logger.info(`Tool executed successfully`);
@@ -203,7 +174,6 @@ export class NetSuiteMCPTools {
 	async clearCache(): Promise<void> {
 		this.customRecordMappings.clear();
 		this.hasFetchedMappings = false;
-		this.hasSeededFromDisk = false;
 		const accountId = await this.oauthManager.getAccountId();
 		if (accountId) {
 			await cacheService.delete(accountId, "toolsCache");
@@ -337,148 +307,16 @@ export class NetSuiteMCPTools {
 	}
 
 	/**
-	 * Seed metadata cache from local records.json reference if it exists.
-	 */
-	async seedMetadataFromLocalRecords(accountId: string): Promise<void> {
-		if (this.hasSeededFromDisk) return;
-		try {
-			const __filename = fileURLToPath(import.meta.url);
-			const __dirname = dirname(__filename);
-			const projectRoot = join(__dirname, "..", "..");
-			const skillsDir = getSkillsDir(projectRoot);
-			const recordsJsonPath = join(
-				skillsDir,
-				"netsuite-suitescript-records-reference",
-				"references",
-				"records.json",
-			);
-
-			try {
-				await fs.access(recordsJsonPath);
-			} catch {
-				logger.info("Local records.json not found. Skipping cache seed.");
-				return;
-			}
-
-			logger.info("Seeding metadata cache from local records.json...");
-			const fileContent = await fs.readFile(recordsJsonPath, "utf-8");
-			const data = JSON.parse(fileContent);
-			if (!data?.records) return;
-
-			const highFrequencyTypes = [
-				"customer",
-				"salesorder",
-				"invoice",
-				"transaction",
-				"item",
-				"vendor",
-				"employee",
-				"contact",
-				"vendorbill",
-				"purchaseorder",
-				"journalentry",
-				"customrecordtype",
-			];
-
-			let seedCount = 0;
-
-			for (const recordType of highFrequencyTypes) {
-				const cacheKey = this.metadataCacheKey("ns_getRecordTypeMetadata", {
-					recordType,
-				});
-				// Only seed if cache does not exist
-				const existing = await cacheService.get(accountId, cacheKey);
-				if (!existing) {
-					const recordInfo = data.records[recordType];
-					if (!recordInfo) continue;
-					const converted = this.convertRecordInfoToMetadata(recordInfo);
-					await cacheService.set(accountId, cacheKey, converted);
-					seedCount++;
-				}
-			}
-
-			this.hasSeededFromDisk = true;
-			if (seedCount > 0) {
-				logger.info(`Seeded ${seedCount} record types into metadata cache.`);
-			} else {
-				logger.info("Metadata cache already seeded.");
-			}
-		} catch (err: unknown) {
-			const msg = err instanceof Error ? err.message : String(err);
-			logger.warn(`Failed to seed metadata cache from records.json: ${msg}`);
-		}
-	}
-
-	/**
-	 * Convert a record info from records.json into NetSuite REST API metadata format.
-	 */
-	private convertRecordInfoToMetadata(recordInfo: LocalRecordInfo): unknown {
-		const properties: Record<string, JsonSchemaProperty> = {};
-
-		for (const field of recordInfo.fields || []) {
-			if (!field.internalId) continue;
-
-			const prop: JsonSchemaProperty = {
-				title: field.label || field.internalId,
-				nullable: field.required !== "true",
-				...(field.help ? { description: field.help } : {}),
-				...mapFieldType(field.type),
-			};
-
-			properties[field.internalId] = prop;
-		}
-
-		if (!properties.id) {
-			properties.id = {
-				title: "Internal ID",
-				type: "string",
-				description: "The internal ID for this record",
-				nullable: true,
-			};
-		}
-		if (!properties.externalId) {
-			properties.externalId = {
-				title: "External ID",
-				type: "string",
-				description: "The external ID for this record",
-				nullable: true,
-			};
-		}
-
-		const metadataResult = {
-			success: true,
-			metadata: {
-				type: "object",
-				properties,
-			},
-		};
-
-		return {
-			content: [
-				{
-					type: "text",
-					text: JSON.stringify(metadataResult),
-				},
-			],
-		};
-	}
-
-	/**
-	 * Prefetch metadata for commonly used record types in parallel.
+	 * Prefetch SuiteQL metadata for commonly used record types in parallel.
 	 */
 	async prefetchCommonMetadata(): Promise<void> {
-		const accountId = await this.oauthManager.getAccountId();
-		if (accountId) {
-			await this.seedMetadataFromLocalRecords(accountId);
-		}
-
 		const types = ["customer", "salesorder", "item", "transaction"];
-		logger.info(`Prefetching metadata for: ${types.join(", ")}...`);
+		logger.info(`Prefetching SuiteQL metadata for: ${types.join(", ")}...`);
 
 		await Promise.all(
 			types.map(async (recordType) => {
 				try {
-					await this.executeTool("ns_getRecordTypeMetadata", { recordType });
+					await this.executeTool("ns_getSuiteQLMetadata", { recordType });
 				} catch (err: unknown) {
 					const msg = err instanceof Error ? err.message : String(err);
 					logger.warn(`Failed to prefetch metadata for ${recordType}: ${msg}`);
@@ -487,6 +325,25 @@ export class NetSuiteMCPTools {
 		);
 
 		logger.info("Prefetching common metadata completed.");
+	}
+
+	private async invalidateSuiteQLTableMetadata(
+		accountId: string,
+		sqlQuery: string,
+	): Promise<void> {
+		const tableNames = extractReferencedTables(sqlQuery);
+		for (const table of tableNames) {
+			try {
+				await cacheService.delete(accountId, `ns_getSuiteQLMetadata_${table}`);
+			} catch {
+				/* cache cleanup is non-fatal */
+			}
+		}
+		if (tableNames.length > 0) {
+			logger.warn(
+				`[Self-heal] Invalidated metadata cache for: ${tableNames.join(", ")}`,
+			);
+		}
 	}
 
 	// ---------------------------------------------------------------------------

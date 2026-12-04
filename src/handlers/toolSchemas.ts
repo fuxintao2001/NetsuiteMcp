@@ -26,16 +26,31 @@ export const RunSuiteQLArgsSchema = z.object({
 		.describe(
 			"Optional array of SuiteQL query strings to execute concurrently in parallel (max 10).",
 		),
-	customRecordMappings: z
-		.array(
-			z.object({
-				rectype: z.union([z.string(), z.number()]),
-				scriptId: z.string().optional(),
-			}),
-		)
+	pageSize: z
+		.number()
+		.int()
+		.min(1)
+		.max(1000)
 		.optional()
 		.describe(
-			"Optional mappings for custom record types (rectype and scriptId).",
+			"Optional page size for SuiteQL pagination (1-1000). Use together with pageIndex for large datasets.",
+		),
+	pageIndex: z
+		.number()
+		.int()
+		.min(0)
+		.optional()
+		.describe(
+			"Optional zero-based page index for SuiteQL pagination. Use together with pageSize.",
+		),
+	maxRows: z
+		.number()
+		.int()
+		.min(1)
+		.max(1000)
+		.optional()
+		.describe(
+			"Maximum number of rows to render in Markdown output (default: 100, max: 1000).",
 		),
 });
 export type RunSuiteQLArgs = z.infer<typeof RunSuiteQLArgsSchema>;
@@ -65,14 +80,7 @@ export const GetMetadataArgsSchema = z.object({
 		.trim()
 		.optional()
 		.describe(
-			"Optional keyword to filter tables, column names, labels, or descriptions.",
-		),
-	source: z
-		.enum(["auto", "offline", "remote"])
-		.default("auto")
-		.optional()
-		.describe(
-			"Metadata source: 'auto' (cached/remote), 'offline' (272 catalog), or 'remote' (live NetSuite API).",
+			"Optional keyword to filter tables, column names, labels, join targets, or descriptions.",
 		),
 	refresh: z
 		.boolean()
@@ -137,6 +145,12 @@ export const GetRecordArgsSchema = z.object({
 		.array(z.string())
 		.optional()
 		.describe("Specific sublist columns/fields to include."),
+	fields: z
+		.union([z.string().trim().min(1), z.array(z.string().trim().min(1)).min(1)])
+		.optional()
+		.describe(
+			"Optional specific header/body fields to retrieve from NetSuite (comma-separated string or array of field IDs).",
+		),
 	format: z
 		.enum(["markdown", "compact_json"])
 		.optional()
@@ -284,11 +298,6 @@ export const UploadFileArgsSchema = z.object({
 		.describe(
 			"Optional SDF project root path containing src/FileCabinet structure.",
 		),
-	authId: z
-		.string()
-		.trim()
-		.optional()
-		.describe("Optional SDF CLI authId to use for file upload."),
 	dryRun: z
 		.boolean()
 		.optional()
@@ -431,6 +440,22 @@ export const CallOfficialArgsSchema = z.object({
 		.describe(
 			"Key-value object containing the arguments to pass to the official NetSuite tool.",
 		),
+	keyword: z
+		.string()
+		.trim()
+		.optional()
+		.describe(
+			"Optional keyword to filter tabular official tool results (e.g. ns_listAllReports, ns_listSavedSearches) before display truncation.",
+		),
+	maxRows: z
+		.number()
+		.int()
+		.min(1)
+		.max(1000)
+		.optional()
+		.describe(
+			"Optional maximum rows to display for tabular official tool results (default: 100, max: 1000).",
+		),
 	format: z
 		.enum(["markdown", "compact_json"])
 		.optional()
@@ -472,14 +497,14 @@ export function createToolInputSchema<T extends z.ZodObject<z.ZodRawShape>>(
 export const RUN_SUITEQL_TOOL = {
 	name: "netsuite_run_suiteql",
 	description:
-		"Execute read-only Oracle NetSuite SuiteQL queries and return tabular results. Supports single-turn parallel batch execution via 'sqlQueries' array or ';' separated statements. Operates under transparent execution with zero implicit rewriting or stealth pagination injection. Enforces fail-fast static guardrails: explicit columns (no SELECT *), mandatory tl.mainline on transactionline, no cross-table JOIN systemnote, and Oracle dialect. CRITICAL CONSTRAINTS & RULES: 1) RECONNAISSANCE FIRST: NEVER guess column names; call netsuite_get_metadata before querying unfamiliar tables or columns. 2) NEVER use BUILTIN.DF() directly in grouped queries alongside GROUP BY — use Common Table Expressions (WITH grp AS (SELECT ...) SELECT ..., BUILTIN.DF(...) FROM grp). 3) FIELD LOCATION & HIERARCHY: 'createdfrom' exists EXCLUSIVELY on 'transactionline' (lines), NOT on 'transaction' (header). Upstream lineage queries require: JOIN transactionline tl ON t.id = tl.transaction WHERE tl.createdfrom = :id AND tl.mainline = 'T'. 4) EXPLICIT TABLE ALIASES: Every table alias referenced in expressions (e.g. tl_check.mainline) MUST be explicitly declared in FROM or JOIN. 5) PAGINATION DIALECT: Use 'FETCH FIRST N ROWS ONLY' (MySQL LIMIT is completely invalid). If NetSuite reports syntax error 'near: FETCH', it indicates an unknown/invalid column preceding FETCH, NOT a paging syntax issue. 6) Transaction lines require mainline = 'F' or 'T'. If rejected, AI must explicitly rewrite the query. Refer to 'netsuite://guides/suiteql' and 'netsuite://queries/golden-templates' for official syntax and patterns.",
+		"Execute read-only Oracle NetSuite SuiteQL queries and return tabular results. Supports single-turn parallel batch execution via 'sqlQueries' array or ';' separated statements, plus native 'pageSize'/'pageIndex' pagination and 'maxRows' display cap. Operates under transparent execution with zero implicit rewriting or stealth pagination injection. Enforces fail-fast static guardrails: explicit columns (no SELECT *), mandatory tl.mainline on transactionline, no cross-table JOIN systemnote, and Oracle dialect. CRITICAL CONSTRAINTS & RULES: 1) RECONNAISSANCE FIRST: NEVER guess column names; call netsuite_get_metadata before querying unfamiliar tables or columns. 2) NEVER use BUILTIN.DF() directly in grouped queries alongside GROUP BY — use Common Table Expressions (WITH grp AS (SELECT ...) SELECT ..., BUILTIN.DF(...) FROM grp). 3) FIELD LOCATION & HIERARCHY: 'createdfrom' exists EXCLUSIVELY on 'transactionline' (lines), NOT on 'transaction' (header). Upstream lineage queries require: JOIN transactionline tl ON t.id = tl.transaction WHERE tl.createdfrom = :id AND tl.mainline = 'T'. 4) EXPLICIT TABLE ALIASES: Every table alias referenced in expressions (e.g. tl_check.mainline) MUST be explicitly declared in FROM or JOIN. 5) PAGINATION DIALECT: Use 'FETCH FIRST N ROWS ONLY' (MySQL LIMIT is completely invalid). If NetSuite reports syntax error 'near: FETCH', it indicates an unknown/invalid column preceding FETCH, NOT a paging syntax issue. 6) Transaction lines require mainline = 'F' or 'T' (or != 'T'). If rejected, AI must explicitly rewrite the query.",
 	inputSchema: createToolInputSchema(RunSuiteQLArgsSchema),
 };
 
 export const GET_METADATA_TOOL = {
 	name: "netsuite_get_metadata",
 	description:
-		"Inspect NetSuite database table schema, valid column names, and data types for SuiteQL and records. Supports single-turn parallel inspection of multiple tables via 'tables'. Powered by 2ms Redis cache and authoritative 272 records catalog.",
+		"Inspect live NetSuite database table schema, valid column names, data types, and join targets (x-n:recordType) via ns_getSuiteQLMetadata with tiered L1+Redis caching, or search the built-in SuiteQL table catalog when 'table'/'tables' is omitted. Supports single-turn parallel inspection of up to 10 tables via 'tables'.",
 	inputSchema: createToolInputSchema(GetMetadataArgsSchema),
 };
 

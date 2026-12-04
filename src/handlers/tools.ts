@@ -177,7 +177,7 @@ const TOOL_DEFINITIONS: AnyToolDefinition[] = [
 		schema: RunSuiteQLArgsSchema,
 		requiresAuth: true,
 		execute: async (args, ctx) => {
-			const { sqlQuery, sqlQueries, customRecordMappings } = args;
+			const { sqlQuery, sqlQueries, pageSize, pageIndex, maxRows } = args;
 
 			const queriesFromSingle = sqlQuery
 				? splitSuiteQLStatements(sqlQuery)
@@ -205,34 +205,6 @@ const TOOL_DEFINITIONS: AnyToolDefinition[] = [
 				);
 			}
 
-			// Custom record rectype resolution if provided
-			const resolvedMappings = customRecordMappings
-				? structuredClone(customRecordMappings)
-				: undefined;
-			if (resolvedMappings) {
-				await Promise.all(
-					resolvedMappings.map(
-						async (mapping: {
-							rectype: string | number;
-							scriptId?: string | undefined;
-						}) => {
-							if (mapping && typeof mapping.rectype === "string") {
-								const resolvedId = await ctx.deps.resolveCustomRecordRectype(
-									mapping.rectype,
-								);
-								if (resolvedId !== null && resolvedId !== undefined) {
-									mapping.rectype = resolvedId;
-								} else {
-									throw new Error(
-										`Could not resolve rectype ID for custom record: ${mapping.rectype}`,
-									);
-								}
-							}
-						},
-					),
-				);
-			}
-
 			// Pre-flight static security & syntax validation (fail-fast in 0ms, zero network cost, zero implicit rewriting)
 			for (const queryStr of queriesToRun) {
 				try {
@@ -243,6 +215,11 @@ const TOOL_DEFINITIONS: AnyToolDefinition[] = [
 					return textResult(reason, true);
 				}
 			}
+
+			const paginationParams: Record<string, unknown> = {
+				...(pageSize !== undefined ? { pageSize } : {}),
+				...(pageIndex !== undefined ? { pageIndex } : {}),
+			};
 
 			// Parallel multi-query execution
 			if (queriesToRun.length > 1) {
@@ -257,16 +234,16 @@ const TOOL_DEFINITIONS: AnyToolDefinition[] = [
 						try {
 							const queryParams: Record<string, unknown> = {
 								sqlQuery: queryStr,
+								...paginationParams,
 							};
-							if (resolvedMappings) {
-								queryParams.customRecordMappings = resolvedMappings;
-							}
 							const queryRes = await ctx.deps.mcpTools.executeTool(
 								"ns_runCustomSuiteQL",
 								queryParams,
 							);
 							assertNoMcpError(queryRes);
-							const formatted = formatSuiteQLToCompactMarkdown(queryRes);
+							const formatted = formatSuiteQLToCompactMarkdown(queryRes, {
+								maxRows,
+							});
 							return {
 								index: index + 1,
 								query: queryStr,
@@ -330,16 +307,14 @@ const TOOL_DEFINITIONS: AnyToolDefinition[] = [
 			);
 			const queryParams: Record<string, unknown> = {
 				sqlQuery: queriesToRun[0],
+				...paginationParams,
 			};
-			if (resolvedMappings) {
-				queryParams.customRecordMappings = resolvedMappings;
-			}
 			const queryRes = await ctx.deps.mcpTools.executeTool(
 				"ns_runCustomSuiteQL",
 				queryParams,
 			);
 			assertNoMcpError(queryRes);
-			return textResult(formatSuiteQLToCompactMarkdown(queryRes));
+			return textResult(formatSuiteQLToCompactMarkdown(queryRes, { maxRows }));
 		},
 	}),
 	defineTool({
@@ -437,16 +412,12 @@ export function registerToolHandlers(deps: ToolHandlerDeps): void {
 
 	// --- tools/list handler ---
 	server.setRequestHandler("tools/list", async () => {
-		const isAuthenticated = await oauthManager.hasValidSession();
-		let accountId: string | undefined;
-		if (isAuthenticated) {
-			accountId =
-				(await oauthManager.getAccountId()) || process.env.NETSUITE_ACCOUNT_ID;
-		}
+		const accountId =
+			(await oauthManager.getAccountId()) || process.env.NETSUITE_ACCOUNT_ID;
 		const isSandbox = accountId ? isSandboxAccount(accountId) : false;
 		const envSuffix = buildEnvSuffix(accountId ?? null);
 
-		// Expose 10 tools in Sandbox (8 Core + 2 Sandbox Mutation), or 8 Core tools in Production
+		// Expose 11 tools in Sandbox (8 Core + 2 Sandbox Mutation + 1 Official), or 9 in Production
 		const activeTools = isSandbox
 			? LOCAL_TOOLS
 			: LOCAL_TOOLS.filter((t) => !SANDBOX_MUTATION_TOOLS.has(t.name));

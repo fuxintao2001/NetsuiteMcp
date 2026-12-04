@@ -130,16 +130,8 @@ export class OAuthManager {
 				);
 
 				console.error(`\n🔐 NetSuite Authentication Required`);
-				console.error(`📋 Opening browser for authentication...\n`);
 
-				// Automatically open browser
-				await openBrowser(authUrl);
-
-				console.error(`📋 If browser didn't open, use this URL:\n`);
-				console.error(`   ${authUrl}\n`);
-				console.error(`⏳ Waiting for authentication...`);
-
-				// Start callback server and wait for OAuth callback
+				// Start callback server BEFORE opening browser so redirect never hits ECONNREFUSED
 				try {
 					await this.callbackServer.start(
 						state,
@@ -147,6 +139,13 @@ export class OAuthManager {
 							await this.handleAuthorizationCode(code);
 						},
 						timeoutMs,
+						async () => {
+							console.error(`📋 Opening browser for authentication...\n`);
+							await openBrowser(authUrl);
+							console.error(`📋 If browser didn't open, use this URL:\n`);
+							console.error(`   ${authUrl}\n`);
+							console.error(`⏳ Waiting for authentication...`);
+						},
 					);
 					console.error(`✅ Authentication successful!\n`);
 				} catch (error: unknown) {
@@ -528,11 +527,11 @@ export class OAuthManager {
 	}
 
 	/**
-	 * Get account ID from session
+	 * Get account ID from session (tokens or config)
 	 */
 	async getAccountId(): Promise<string | undefined> {
 		const session = await this.storage.load();
-		return session?.tokens?.accountId;
+		return session?.tokens?.accountId || session?.config?.accountId;
 	}
 
 	/**
@@ -549,10 +548,15 @@ export class OAuthManager {
 	}> {
 		const session = await this.storage.load();
 		const authenticated = !!(session?.authenticated && session?.tokens);
+		const configuredAccountId =
+			session?.tokens?.accountId ||
+			session?.config?.accountId ||
+			process.env.NETSUITE_ACCOUNT_ID;
 
 		if (!authenticated || !session?.tokens) {
 			return {
 				authenticated: false,
+				...(configuredAccountId ? { accountId: configuredAccountId } : {}),
 				refreshSchedulerActive: this.tokenRefreshScheduler.isRunning(),
 			};
 		}

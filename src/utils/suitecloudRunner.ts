@@ -35,19 +35,77 @@ interface MultiFileResolutionResult {
 	warnings: string[];
 }
 
-interface AuthInfo {
+export interface AuthInfo {
 	authId: string;
 	account: string;
 	role: string;
 	domain?: string | undefined;
+	isSandbox: boolean;
 }
 
-interface AuthSyncResult {
+export interface ProjectAuthInspection {
 	configuredAuthId?: string | undefined;
-	matchedAuthId?: string | undefined;
-	autoUpdated: boolean;
+	configuredAccountId?: string | undefined;
+	configuredIsSandbox?: boolean | undefined;
+	accountMatches?: boolean | undefined;
+	suggestedAuthId?: string | undefined;
 	availableAuthIds: string[];
-	warning?: string | undefined;
+}
+
+function extractAccountIdFromAuth(
+	authId: string,
+	domain?: string,
+): string | undefined {
+	if (domain) {
+		const domainMatch = domain
+			.trim()
+			.match(/^([a-z0-9_-]+)\.app\.netsuite\.com/i);
+		if (domainMatch?.[1]) {
+			return domainMatch[1].toLowerCase();
+		}
+	}
+	const authMatch = authId.trim().match(/^(\d+(?:[_-]sb\d+)?|tstdrv\d+)/i);
+	if (authMatch?.[1]) {
+		return authMatch[1].toLowerCase().replace(/_/g, "-");
+	}
+	return undefined;
+}
+
+/**
+ * Parses `suitecloud account:manageauth --list` output, stripping VT control characters
+ * and terminal spinner `\r` fragments.
+ */
+export function parseManageAuthListOutput(stdout: string): AuthInfo[] {
+	const results: AuthInfo[] = [];
+	const cleanStdout = stripVTControlCharacters(stdout || "");
+	const lines = cleanStdout.split("\n");
+	for (const line of lines) {
+		const finalSegment = line
+			.split("\r")
+			.map((s) => s.trim())
+			.filter(Boolean)
+			.pop();
+		if (!finalSegment?.includes("|")) continue;
+
+		const parts = finalSegment.split("|").map((p) => p.trim());
+		const authId = parts[0] || "";
+		if (!authId || authId.toLowerCase().includes("loading")) continue;
+
+		const rolePart = parts[1] || "";
+		const domainPart = parts[2] || undefined;
+		const account =
+			extractAccountIdFromAuth(authId, domainPart) || authId.toLowerCase();
+		const isSandbox = isSandboxAccount(account) || isSandboxAccount(authId);
+
+		results.push({
+			authId,
+			account,
+			role: rolePart,
+			domain: domainPart,
+			isSandbox,
+		});
+	}
+	return results;
 }
 
 interface UploadExecutionResult {
@@ -70,10 +128,7 @@ export class SuiteCloudRunnerService {
 	 * 4. process.cwd() inspection
 	 */
 	findSdfProjectRoot(startDir?: string, accountId?: string): string | null {
-		// 1. If startDir is specified and not the MCP server's own root, search upwards
-		if (startDir && path.resolve(startDir) !== path.resolve(process.cwd())) {
-			return this.searchUpwards(startDir);
-		}
+		// 1. If startDir is specified, search upwards
 		if (startDir) {
 			const candidate = this.searchUpwards(startDir);
 			if (candidate) return candidate;
@@ -580,117 +635,96 @@ export class SuiteCloudRunnerService {
 					env,
 				},
 			);
-
-			const results: AuthInfo[] = [];
-			const cleanStdout = stripVTControlCharacters(stdout || "");
-			const lines = cleanStdout.split("\n");
-			for (const line of lines) {
-				const trimmed = line.trim();
-				if (!trimmed?.includes("|")) continue;
-				const parts = trimmed.split("|").map((p) => p.trim());
-				const authId = parts[0] || "";
-				const rolePart = parts[1] || "";
-				const domainPart = parts[2];
-				const accountMatch = authId.match(
-					/^([a-zA-Z0-9_-]+?)(?:-[a-zA-Z0-9]+)?$/,
-				);
-				const account = accountMatch?.[1] ? accountMatch[1] : authId;
-
-				results.push({
-					authId,
-					account,
-					role: rolePart,
-					domain: domainPart,
-				});
-			}
-			return results;
+			return parseManageAuthListOutput(stdout || "");
 		} catch {
 			return [];
 		}
 	}
 
 	/**
-	 * Verify project.json defaultAuthId with active target account ID (read-only inspection).
-	 * Strictly read-only: never modifies the user's project.json on disk.
+	 * Inspects `project.json`'s `defaultAuthId` (the sole auth ID honored by `suitecloud file:upload`)
+	 * and verifies whether it matches the active MCP session's target account & environment.
+	 * Strictly read-only: never modifies `project.json` on disk.
 	 */
-	async syncProjectAuthId(
+	async inspectProjectAuth(
 		projectRoot: string,
 		targetAccountId: string,
-		preferredAuthId?: string,
-	): Promise<AuthSyncResult> {
+	): Promise<ProjectAuthInspection> {
 		const projectJsonPath = path.join(projectRoot, "project.json");
-		let currentConfiguredAuthId: string | undefined;
+		let configuredAuthId: string | undefined;
 
 		if (fs.existsSync(projectJsonPath)) {
 			try {
 				const projectJson = JSON.parse(
 					fs.readFileSync(projectJsonPath, "utf-8"),
 				) as Record<string, unknown>;
-				currentConfiguredAuthId = projectJson.defaultAuthId as string;
-			} catch {}
-		}
-
-		const available = await this.getAvailableAuthIds();
-		const availableIds = available.map((a) => a.authId);
-
-		// If caller explicitly provided preferredAuthId
-		if (preferredAuthId) {
-			return {
-				configuredAuthId: currentConfiguredAuthId || preferredAuthId,
-				matchedAuthId: preferredAuthId,
-				autoUpdated: false,
-				availableAuthIds: availableIds,
-			};
-		}
-
-		const targetIsSandbox = isSandboxAccount(targetAccountId);
-		const normTarget = targetAccountId.toLowerCase().replace(/[-_]/g, "");
-
-		// Check if current defaultAuthId in project.json already matches target account ID
-		if (currentConfiguredAuthId) {
-			const currentIsSandbox = isSandboxAccount(currentConfiguredAuthId);
-			if (currentIsSandbox === targetIsSandbox) {
-				const normCurrent = currentConfiguredAuthId
-					.toLowerCase()
-					.replace(/[-_]/g, "");
-				if (normCurrent === normTarget) {
-					return {
-						configuredAuthId: currentConfiguredAuthId,
-						matchedAuthId: currentConfiguredAuthId,
-						autoUpdated: false,
-						availableAuthIds: availableIds,
-					};
+				if (typeof projectJson.defaultAuthId === "string") {
+					const trimmed = projectJson.defaultAuthId.trim();
+					if (trimmed) configuredAuthId = trimmed;
 				}
+			} catch {
+				// Unreadable project.json
 			}
 		}
 
-		// Find best match among available auth IDs
-		// Strictly enforce matching environment (sandbox vs production) and avoid cross-environment matching
-		const matched = available.find((a) => {
-			if (isSandboxAccount(a.authId) !== targetIsSandbox) return false;
-			const normAuth = a.authId.toLowerCase().replace(/[-_]/g, "");
-			const normAccount = a.account.toLowerCase().replace(/[-_]/g, "");
-			return normAuth === normTarget || normAccount === normTarget;
-		});
+		const available = await this.getAvailableAuthIds();
+		const availableAuthIds = available.map((a) => a.authId);
 
-		if (matched) {
+		const hasKnownTarget =
+			Boolean(targetAccountId) &&
+			targetAccountId.trim().toUpperCase() !== "UNKNOWN";
+		const targetIsSandbox = hasKnownTarget
+			? isSandboxAccount(targetAccountId)
+			: false;
+		const normTarget = hasKnownTarget
+			? targetAccountId.toLowerCase().replace(/[-_]/g, "")
+			: "";
+
+		const suggested = hasKnownTarget
+			? available.find((a) => {
+					if (a.isSandbox !== targetIsSandbox) return false;
+					const normAuth = a.authId.toLowerCase().replace(/[-_]/g, "");
+					const normAccount = a.account.toLowerCase().replace(/[-_]/g, "");
+					return normAuth === normTarget || normAccount === normTarget;
+				})
+			: undefined;
+
+		if (!configuredAuthId) {
 			return {
-				configuredAuthId: currentConfiguredAuthId,
-				matchedAuthId: matched.authId,
-				autoUpdated: false,
-				availableAuthIds: availableIds,
+				availableAuthIds,
+				...(suggested ? { suggestedAuthId: suggested.authId } : {}),
 			};
 		}
 
+		const matchedConfigured = available.find(
+			(a) => a.authId.toLowerCase() === configuredAuthId.toLowerCase(),
+		);
+		const configuredAccountId =
+			matchedConfigured?.account || extractAccountIdFromAuth(configuredAuthId);
+		const configuredIsSandbox =
+			matchedConfigured?.isSandbox ??
+			(configuredAccountId
+				? isSandboxAccount(configuredAccountId) ||
+					isSandboxAccount(configuredAuthId)
+				: isSandboxAccount(configuredAuthId));
+
+		let accountMatches: boolean | undefined;
+		if (hasKnownTarget && configuredAccountId) {
+			const normConfigured = configuredAccountId
+				.toLowerCase()
+				.replace(/[-_]/g, "");
+			accountMatches =
+				normConfigured === normTarget &&
+				configuredIsSandbox === targetIsSandbox;
+		}
+
 		return {
-			configuredAuthId: currentConfiguredAuthId,
-			autoUpdated: false,
-			availableAuthIds: availableIds,
-			warning:
-				`⚠️ 未找到匹配账号 '${targetAccountId}' 的 SuiteCloud Auth ID。` +
-				`当前 project.json 配置: '${currentConfiguredAuthId || "未设置"}'。` +
-				`已配置的 Auth IDs: ${availableIds.length > 0 ? availableIds.join(", ") : "无"}。` +
-				`若上传失败，请在终端执行 'npx suitecloud account:setup' 授权此账号。`,
+			configuredAuthId,
+			...(configuredAccountId ? { configuredAccountId } : {}),
+			configuredIsSandbox,
+			...(accountMatches !== undefined ? { accountMatches } : {}),
+			...(suggested ? { suggestedAuthId: suggested.authId } : {}),
+			availableAuthIds,
 		};
 	}
 
@@ -861,7 +895,6 @@ export class SuiteCloudRunnerService {
 		fileCabinetPaths: string | string[],
 		options?: {
 			targetAccountId?: string | undefined;
-			authId?: string | undefined;
 		},
 	): Promise<UploadExecutionResult> {
 		const startTime = Date.now();
@@ -907,7 +940,6 @@ export class SuiteCloudRunnerService {
 				execErr.stdout || execErr.message || "",
 				{
 					targetAccountId: options?.targetAccountId || "UNKNOWN",
-					authId: options?.authId,
 					paths: pathsArray,
 				},
 			);

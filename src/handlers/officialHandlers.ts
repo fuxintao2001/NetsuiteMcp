@@ -1,8 +1,8 @@
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import type { NetSuiteMCPTools } from "../mcp/tools.js";
 import {
-	cleanRecordPayload,
-	formatSuiteQLToCompactMarkdown,
+	formatOfficialToolOutput,
+	sanitizeMarkdownCell,
 } from "../utils/contextSlimmer.js";
 import {
 	assertNoMcpError,
@@ -56,7 +56,10 @@ const MUTATION_TOOLS = new Set(["ns_createrecord", "ns_updaterecord"]);
  * - 'call': Execute an official NetSuite native tool with production write protection.
  */
 export async function handleCallOfficial(
-	args: CallOfficialArgs,
+	args: CallOfficialArgs & {
+		keyword?: string | undefined;
+		maxRows?: number | undefined;
+	},
 	mcpTools: NetSuiteMCPTools,
 	accountId?: string | undefined,
 	isSandbox = false,
@@ -185,7 +188,7 @@ export async function handleCallOfficial(
 				for (const [key, prop] of Object.entries(props)) {
 					const req = requiredKeys.has(key) ? "✅ Yes" : "No";
 					const type = prop.type || "string";
-					const desc = (prop.description || "").replace(/\|/g, "\\|");
+					const desc = sanitizeMarkdownCell(prop.description || "");
 					schemaMd += `| \`${key}\` | \`${type}\` | ${req} | ${desc} |\n`;
 				}
 			}
@@ -243,28 +246,6 @@ export async function handleCallOfficial(
 		);
 		assertNoMcpError(rawResult);
 
-		// Handle compact_json output format
-		if (args.format === "compact_json") {
-			let contentToFormat: unknown = rawResult;
-			if (
-				rawResult &&
-				typeof rawResult === "object" &&
-				"content" in (rawResult as Record<string, unknown>)
-			) {
-				const c = (rawResult as { content?: Array<{ text?: string }> }).content;
-				if (Array.isArray(c) && c[0]?.text) {
-					try {
-						contentToFormat = JSON.parse(c[0].text);
-					} catch {
-						contentToFormat = c[0].text;
-					}
-				}
-			}
-			return textResult(JSON.stringify(cleanRecordPayload(contentToFormat)));
-		}
-
-		// Handle markdown output format (default)
-		// If result contains text JSON array (like from ns_runSavedSearch or ns_listAllReports), format to table
 		let parsedData: unknown = rawResult;
 		if (
 			rawResult &&
@@ -281,26 +262,12 @@ export async function handleCallOfficial(
 			}
 		}
 
-		if (
-			Array.isArray(parsedData) ||
-			(parsedData && typeof parsedData === "object")
-		) {
-			const tableMd = formatSuiteQLToCompactMarkdown(parsedData);
-			if (tableMd && tableMd !== "No rows returned.") {
-				return textResult(
-					`## 🏛️ Official Tool: \`${toolName}\`\n\n${tableMd}`.trim(),
-				);
-			}
-		}
-
-		// Fallback to text representation
-		const textOutput =
-			typeof parsedData === "string"
-				? parsedData
-				: JSON.stringify(cleanRecordPayload(parsedData), null, 2);
-
 		return textResult(
-			`## 🏛️ Official Tool: \`${toolName}\`\n\n${textOutput}`.trim(),
+			formatOfficialToolOutput(toolName, parsedData, {
+				format: args.format,
+				keyword: args.keyword,
+				maxRows: args.maxRows,
+			}),
 		);
 	} catch (err: unknown) {
 		const errorMsg = err instanceof Error ? err.message : String(err);

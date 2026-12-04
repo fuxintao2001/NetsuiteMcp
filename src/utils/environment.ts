@@ -47,37 +47,6 @@ export function buildEnvSuffix(accountId: string | null): string {
 }
 
 /**
- * Get the path to the NetSuite skills directory.
- *
- * Checks:
- * 1. env.NETSUITE_SKILLS_PATH
- * 2. If in a test environment, falls back to local `projectRoot/skills`.
- * 3. The global config directory `~/.gemini/config/skills`
- * 4. Fallback to local `projectRoot/skills`.
- */
-export function getSkillsDir(projectRoot?: string): string {
-	if (process.env.NETSUITE_SKILLS_PATH) {
-		return process.env.NETSUITE_SKILLS_PATH;
-	}
-	if (process.env.NODE_ENV === "test" && projectRoot) {
-		return path.join(projectRoot, "skills");
-	}
-	const globalPath = path.join(os.homedir(), ".gemini", "config", "skills");
-	if (fs.existsSync(globalPath)) {
-		return globalPath;
-	}
-	const localRoot = projectRoot || defaultProjectRoot;
-	const localSkills = path.join(localRoot, "skills");
-	if (fs.existsSync(localSkills)) {
-		return localSkills;
-	}
-	if (projectRoot) {
-		return path.join(projectRoot, "skills");
-	}
-	return globalPath;
-}
-
-/**
  * Get standard configuration directory for NetSuite MCP (~/.config/netsuite-mcp).
  */
 export function getDefaultConfigDir(): string {

@@ -9,7 +9,10 @@ import {
 	generateNetSuiteSuiteletUrl,
 	generateNetSuiteUrl,
 } from "../utils/netsuiteUrls.js";
-import { suitecloudRunnerService } from "../utils/suitecloudRunner.js";
+import {
+	type SuiteCloudRunnerService,
+	suitecloudRunnerService,
+} from "../utils/suitecloudRunner.js";
 import type { UploadFileArgs } from "./toolSchemas.js";
 import { textResult } from "./types.js";
 
@@ -66,11 +69,11 @@ export async function handleUploadFile(
 	oauthManager: OAuthManager,
 	defaultProjectRoot: string,
 	mcpTools?: NetSuiteMCPTools,
+	runner: SuiteCloudRunnerService = suitecloudRunnerService,
 ): Promise<ToolResponse> {
 	const {
 		paths,
 		projectPath: customProjectPath,
-		authId: customAuthId,
 		dryRun,
 		skipValidation,
 		allowProduction,
@@ -88,7 +91,7 @@ export async function handleUploadFile(
 	let resolvedProjectRoot: string;
 	if (customProjectPath) {
 		resolvedProjectRoot =
-			suitecloudRunnerService.searchUpwards(customProjectPath) ||
+			runner.searchUpwards(customProjectPath) ||
 			path.resolve(customProjectPath);
 	} else {
 		let candidateStartDir: string | undefined;
@@ -100,18 +103,14 @@ export async function handleUploadFile(
 		}
 
 		resolvedProjectRoot =
-			suitecloudRunnerService.findSdfProjectRoot(
-				candidateStartDir,
-				currentAccountId,
-			) || candidateStartDir;
+			runner.findSdfProjectRoot(candidateStartDir, currentAccountId) ||
+			candidateStartDir;
 	}
 
 	// 2. Resolve and inspect target files
-	const resolution = suitecloudRunnerService.resolveUploadFiles(
-		resolvedProjectRoot,
-		paths,
-		{ skipValidation },
-	);
+	const resolution = runner.resolveUploadFiles(resolvedProjectRoot, paths, {
+		skipValidation,
+	});
 
 	if (resolution.files.length === 0) {
 		return textResult(
@@ -153,30 +152,55 @@ export async function handleUploadFile(
 		return textResult(syntaxMd, true);
 	}
 
-	// 5. SuiteCloud Auth ID Verification and Auto-Synchronization
-	const authSync = await suitecloudRunnerService.syncProjectAuthId(
+	// 5. SuiteCloud project.json defaultAuthId verification (strictly authoritative)
+	const authInspection = await runner.inspectProjectAuth(
 		resolvedProjectRoot,
 		currentAccountId,
-		customAuthId,
 	);
 
-	const effectiveAuthId =
-		authSync.matchedAuthId || authSync.configuredAuthId || "UNKNOWN";
+	if (!authInspection.configuredAuthId) {
+		const suggestText = authInspection.suggestedAuthId
+			? `\n👉 检测到本机匹配账号的 Auth ID 为 \`${authInspection.suggestedAuthId}\`，请先在项目目录执行：\n\`\`\`bash\nnpx suitecloud account:setup:ci --select ${authInspection.suggestedAuthId}\n\`\`\``
+			: `\n👉 请先在项目目录执行 \`npx suitecloud account:setup\` 或 \`npx suitecloud account:setup:ci --select <authId>\` 配置目标账号。`;
+		const availableText =
+			authInspection.availableAuthIds.length > 0
+				? `\n本机已配置 Auth IDs: \`${authInspection.availableAuthIds.join("`, `")}\``
+				: "";
+		return textResult(
+			`❌ **未配置 SuiteCloud \`defaultAuthId\`**\n\n` +
+				`项目 \`${resolvedProjectRoot}/project.json\` 中缺少 \`defaultAuthId\`，\`suitecloud file:upload\` 无法确认目标环境。${availableText}${suggestText}`,
+			true,
+		);
+	}
 
-	// 6. Production Safety Check (Rule 3)
-	const effectiveAuthIsProd =
-		effectiveAuthId !== "UNKNOWN" && !isSandboxAccount(effectiveAuthId);
-	const targetIsProd = isProd || effectiveAuthIsProd;
+	const effectiveAuthId = authInspection.configuredAuthId;
+
+	if (authInspection.accountMatches === false) {
+		const targetEnvLabel = isProd ? "🚨 PRODUCTION" : "🛡️ SANDBOX";
+		const configuredEnvLabel =
+			authInspection.configuredIsSandbox === false
+				? "🚨 PRODUCTION"
+				: "🛡️ SANDBOX";
+		const switchHint = authInspection.suggestedAuthId
+			? `\n\n👉 **修复方式**：在项目目录执行以下命令切换 \`project.json\` 默认授权后重试：\n\`\`\`bash\nnpx suitecloud account:setup:ci --select ${authInspection.suggestedAuthId}\n\`\`\``
+			: "";
+		return textResult(
+			`🚨 **SuiteCloud 账号不一致拦截 (Cross-Account Mismatch)**\n\n` +
+				`\`suitecloud file:upload\` 仅使用 \`project.json\` 中的 \`defaultAuthId\`，与当前 MCP 会话账号不一致，已硬拦截以防误传：\n` +
+				`- **当前 MCP 会话账号**: \`${currentAccountId.toUpperCase()}\` (${targetEnvLabel})\n` +
+				`- **project.json defaultAuthId**: \`${effectiveAuthId}\` → 实际指向 \`${(authInspection.configuredAccountId || "UNKNOWN").toUpperCase()}\` (${configuredEnvLabel})${switchHint}`,
+			true,
+		);
+	}
+
+	// 6. Production Safety Check
+	const configuredIsProd = authInspection.configuredIsSandbox === false;
+	const targetIsProd = isProd || configuredIsProd;
 
 	if (targetIsProd && !allowProduction) {
 		let prodMd = `🚨 **生产环境安全拦截 (Production Safety Block)**\n\n`;
-		if (effectiveAuthIsProd && !isProd) {
-			prodMd += `⚠️ 严重警告：当前目标 NetSuite 会话为沙箱环境 (\`${currentAccountId.toUpperCase()}\`)，但项目配置的 Auth ID (\`${effectiveAuthId}\`) 指向**生产环境**！\n`;
-			prodMd += `为防止沙箱代码误传生产环境，已被硬拦截。\n\n`;
-		} else {
-			prodMd += `当前目标 NetSuite 账号为**生产环境** (\`${currentAccountId.toUpperCase()}\`)。\n`;
-			prodMd += `为防止误操作覆盖生产代码，需获得用户明确授权。\n\n`;
-		}
+		prodMd += `当前目标 NetSuite 账号为**生产环境** (\`${(authInspection.configuredAccountId || currentAccountId).toUpperCase()}\`，Auth ID: \`${effectiveAuthId}\`)。\n`;
+		prodMd += `为防止误操作覆盖生产代码，需获得用户明确授权。\n\n`;
 		prodMd += `### 待上传文件清单（共 ${resolution.files.length} 个文件，${(resolution.totalBytes / 1024).toFixed(2)} KB）：\n`;
 		for (const f of resolution.files) {
 			const targetDisplay = formatTargetFileDisplay(
@@ -196,9 +220,9 @@ export async function handleUploadFile(
 	if (dryRun) {
 		let previewMd = `## 🔍 SuiteCloud File Upload Preview (Dry Run)\n\n`;
 		previewMd += `| 配置项 | 详情 |\n|---|---|\n`;
-		previewMd += `| **目标账号** | \`${currentAccountId.toUpperCase()}\` (${isProd ? "🚨 PRODUCTION" : "🛡️ SANDBOX"}) |\n`;
+		previewMd += `| **目标账号** | \`${currentAccountId.toUpperCase()}\` (${targetIsProd ? "🚨 PRODUCTION" : "🛡️ SANDBOX"}) |\n`;
 		previewMd += `| **SDF 项目目录** | \`${resolvedProjectRoot}\` |\n`;
-		previewMd += `| **SuiteCloud Auth ID** | \`${effectiveAuthId}\` ${authSync.autoUpdated ? "(已自动对齐)" : ""} |\n`;
+		previewMd += `| **SuiteCloud Auth ID** | \`${effectiveAuthId}\` |\n`;
 		previewMd += `| **文件总数 / 总大小** | ${resolution.files.length} 个文件 / ${(resolution.totalBytes / 1024).toFixed(2)} KB |\n`;
 		previewMd += `| **执行命令预览** | \`suitecloud file:upload --paths "${uploadFcPaths.join(" ")}"\` |\n\n`;
 
@@ -215,9 +239,6 @@ export async function handleUploadFile(
 			previewMd += `| ${idx + 1} | \`${f.fileCabinetPath}\` | \`${f.localFullPath}\` | ${sizeKb} KB | ${scriptInfo} | ${status} |\n`;
 		});
 
-		if (authSync.warning) {
-			previewMd += `\n> [!WARNING]\n> ${authSync.warning}\n`;
-		}
 		if (resolution.warnings.length > 0) {
 			previewMd += `\n> [!NOTE]\n> ${resolution.warnings.join("\n> ")}\n`;
 		}
@@ -251,12 +272,11 @@ export async function handleUploadFile(
 	}
 
 	// 9. Execute the upload via SuiteCloud CLI
-	const execResult = await suitecloudRunnerService.executeUpload(
+	const execResult = await runner.executeUpload(
 		resolvedProjectRoot,
 		uploadFcPaths,
 		{
 			targetAccountId: currentAccountId,
-			authId: effectiveAuthId,
 		},
 	);
 

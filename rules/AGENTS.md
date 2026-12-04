@@ -92,13 +92,14 @@ Deep domain knowledge is loaded on demand. Proactively read the corresponding sk
    - When operating on unverified custom records (`customrecord_*`), custom fields (`custbody_*`, `custcol_*`), or unlisted tables, call `netsuite_get_metadata` first (pass `tables: [...]` to inspect up to 10 tables in 1 turn).
 
 ### 4.2 Single-Turn Fan-Out Mandate (Zero Sequential Serialization)
-- **Batch-Parameter First**:
-  - Multiple SuiteQL queries ➔ `netsuite_run_suiteql({ sqlQueries: ["SELECT ...", "SELECT ..."] })`
+- **Batch-Parameter & Pagination First**:
+  - Multiple SuiteQL queries ➔ `netsuite_run_suiteql({ sqlQueries: ["SELECT ...", "SELECT ..."] })` (supports `pageSize`, `pageIndex`, `maxRows`)
   - Multiple table schemas ➔ `netsuite_get_metadata({ tables: ["table_a", "table_b"] })`
-  - Multiple records ➔ `netsuite_get_record({ recordType: "...", ids: ["SO1001", "SO1002"] })`
+  - Multiple records ➔ `netsuite_get_record({ recordType: "...", ids: ["SO1001", "SO1002"], fields: ["tranId", "entity"] })`
   - Multiple script logs ➔ `netsuite_get_script_logs({ scriptIds: ["customscript_a", "customscript_b"] })`
   - Multiple audit notes ➔ `netsuite_get_system_notes({ recordIds: ["101", "102"] })`
   - Multiple file uploads ➔ `netsuite_upload_file({ paths: ["a.js", "b.js"] })`
+  - Official list filtering ➔ `netsuite_call_official({ action: "call", toolName: "ns_listAllReports", keyword: "..." })`
 - **Multi-Tool Call Fan-Out**:
   - Emit independent read-only tool calls (`netsuite_get_record` + `netsuite_get_script_logs` + `netsuite_get_system_notes`) concurrently in the **exact same assistant turn**.
 

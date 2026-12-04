@@ -70,6 +70,24 @@ describe("SuiteQL Guardrail & Rule Engine", () => {
 			const res = validateSuiteQL(sql);
 			assert.strictEqual(res.valid, true);
 		});
+
+		it("allows transactionline with mainline != 'T' and <> 'T'", () => {
+			const sqlNeq =
+				"SELECT id, item, quantity FROM transactionline WHERE mainline != 'T' FETCH FIRST 10 ROWS ONLY";
+			const sqlAngle =
+				"SELECT id, item, quantity FROM transactionline WHERE mainline <> 'T' FETCH FIRST 10 ROWS ONLY";
+			assert.strictEqual(validateSuiteQL(sqlNeq).valid, true);
+			assert.strictEqual(validateSuiteQL(sqlAngle).valid, true);
+		});
+
+		it("allows legitimate SELECT queries with column aliases like merge, update, drop", () => {
+			const sql1 =
+				"SELECT id, name AS merge FROM customer FETCH FIRST 5 ROWS ONLY";
+			const sql2 =
+				"SELECT id, status AS update, tranid AS drop FROM transaction FETCH FIRST 5 ROWS ONLY";
+			assert.strictEqual(validateSuiteQL(sql1).valid, true);
+			assert.strictEqual(validateSuiteQL(sql2).valid, true);
+		});
 	});
 
 	describe("2. Security & Anti-Injection Guardrails", () => {
