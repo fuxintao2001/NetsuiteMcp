@@ -35,3 +35,7 @@ dist/
 # Scratch & artifacts
 scratch/
 artifact/
+
+# Local browser testing credentials (NEVER commit)
+.netsuite-credentials.local.json
+*.credentials.local.json

@@ -27,7 +27,8 @@
     "lint": "biome check src",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test 'test/**/*.test.ts'",
-    "cache:clean": "node scripts/clean-redis-cache.js"
+    "cache:clean": "node scripts/clean-redis-cache.js",
+    "creds": "node --import tsx scripts/credentials.ts"
   },
   "keywords": [
     "netsuite",
