@@ -464,6 +464,46 @@ export const CallOfficialArgsSchema = z.object({
 });
 export type CallOfficialArgs = z.infer<typeof CallOfficialArgsSchema>;
 
+/**
+ * 12. netsuite_get_browser_credentials
+ * Local gitignored credential store for automated NetSuite UI browser testing.
+ */
+export const BrowserCredentialsArgsSchema = z.object({
+	action: z
+		.enum(["get", "list", "set", "remove"])
+		.optional()
+		.default("get")
+		.describe(
+			"Action to perform: 'get' (retrieve loginUrl, email, password for an account), 'list' (list stored accounts with masked passwords), 'set' (store/update credentials locally), or 'remove' (delete credentials).",
+		),
+	accountId: z
+		.string()
+		.trim()
+		.optional()
+		.describe(
+			"NetSuite account ID (e.g. '5848789', '5848789_SB1', '9260916', '9260916-sb1'). Optional for 'get': defaults to the active MCP server account.",
+		),
+	email: z
+		.string()
+		.trim()
+		.optional()
+		.describe("Login email/username. Required when action is 'set'."),
+	password: z
+		.string()
+		.optional()
+		.describe("Login password. Required when action is 'set'."),
+	loginUrl: z
+		.string()
+		.trim()
+		.optional()
+		.describe(
+			"Optional custom NetSuite login URL. Defaults to https://<normalizedAccountId>.app.netsuite.com when omitted.",
+		),
+});
+export type BrowserCredentialsArgs = z.infer<
+	typeof BrowserCredentialsArgsSchema
+>;
+
 // ---------------------------------------------------------------------------
 // Automatic MCP InputSchema Derivation from Zod Schemas
 // ---------------------------------------------------------------------------
@@ -571,6 +611,13 @@ export const CALL_OFFICIAL_TOOL = {
 	inputSchema: createToolInputSchema(CallOfficialArgsSchema),
 };
 
+export const BROWSER_CREDENTIALS_TOOL = {
+	name: "netsuite_get_browser_credentials",
+	description:
+		"Retrieve or manage locally stored (gitignored) NetSuite UI login credentials (loginUrl, email, password) for automated browser testing. Call this before invoking the built-in browser subagent to test NetSuite so the user does not have to manually enter passwords.",
+	inputSchema: createToolInputSchema(BrowserCredentialsArgsSchema),
+};
+
 /** Set of tools restricted strictly to Sandbox / Test environments. */
 export const SANDBOX_MUTATION_TOOLS = new Set([
 	"netsuite_create_record",
@@ -590,4 +637,5 @@ export const LOCAL_TOOLS = [
 	CREATE_RECORD_TOOL,
 	UPDATE_RECORD_TOOL,
 	CALL_OFFICIAL_TOOL,
+	BROWSER_CREDENTIALS_TOOL,
 ];

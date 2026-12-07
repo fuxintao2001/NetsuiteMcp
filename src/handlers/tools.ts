@@ -16,6 +16,7 @@ import {
 	splitSuiteQLStatements,
 } from "../utils/suiteqlGuard.js";
 import { handleAuth, handleStatus } from "./authHandlers.js";
+import { handleBrowserCredentials } from "./browserCredentialHandlers.js";
 import { handleCallOfficial } from "./officialHandlers.js";
 import { handleGetScriptLogs } from "./queryHandlers.js";
 import {
@@ -27,6 +28,7 @@ import {
 } from "./recordHandlers.js";
 import {
 	AuthArgsSchema,
+	BrowserCredentialsArgsSchema,
 	CallOfficialArgsSchema,
 	CreateRecordArgsSchema,
 	GetMetadataArgsSchema,
@@ -396,6 +398,13 @@ const TOOL_DEFINITIONS: AnyToolDefinition[] = [
 		requiresAuth: true,
 		execute: async (args, ctx) =>
 			handleCallOfficial(args, ctx.deps.mcpTools, ctx.accountId, ctx.isSandbox),
+	}),
+	defineTool({
+		name: "netsuite_get_browser_credentials",
+		schema: BrowserCredentialsArgsSchema,
+		requiresAuth: false,
+		execute: async (args, ctx) =>
+			handleBrowserCredentials(args, ctx.deps.projectRoot, ctx.accountId),
 	}),
 ];
 

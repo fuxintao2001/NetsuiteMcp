@@ -145,3 +145,12 @@ When an MCP tool returns a diagnostic tag, explicitly rewrite the query or param
 | `PERMISSION DENIED — HARD STOP` | HTTP 403 / `INSUFFICIENT_PERMISSION` | **Halt immediately.** Consult the `netsuite-sdf-roles-and-permissions` skill and report the missing permission key. |
 | `[Production Safety Violation]` | Mutation attempted in Production | Inform the user that record creation/updates are restricted to Sandbox environments. |
 | `NETWORK_OR_TIMEOUT` | Transient gateway timeout | Do NOT modify SQL. Retry with exponential backoff (<= 2 retries) or reduce page size. |
+
+---
+
+## 🌐 7. Automated Browser Testing Credentials (`netsuite_get_browser_credentials`)
+
+When the user asks to test, inspect, or operate NetSuite in Antigravity's built-in `browser` subagent:
+1. **Fetch Stored Credentials First**: Call `netsuite_get_browser_credentials` (e.g. `action: "get"`, `accountId: "<target>"`) before invoking the `browser` subagent.
+2. **Auto-Fill Login**: Pass the returned `loginUrl`, `email`, and `password` directly in the `browser` subagent prompt so the browser logs in automatically without prompting the user for passwords.
+3. **Never Leak Secrets**: Do not echo plaintext passwords in user-facing summaries unless explicitly requested, and never commit local credential files to Git.

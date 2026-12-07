@@ -1,77 +1,20 @@
 #!/usr/bin/env node
 
-import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	getCredential,
+	getCredentialsFilePath,
+	listCredentials,
+	maskSecret,
+	normalizeAccountId,
+	removeCredential,
+	setCredential,
+} from "../src/utils/browserCredentials.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, "..");
-const CREDENTIALS_FILE = path.join(
-	projectRoot,
-	".netsuite-credentials.local.json",
-);
-
-interface CredentialEntry {
-	accountId: string;
-	email: string;
-	password: string;
-	loginUrl: string;
-	updatedAt: string;
-}
-
-interface CredentialStore {
-	version: 1;
-	accounts: Record<string, CredentialEntry>;
-}
-
-function normalizeAccountId(accountId: string): string {
-	return accountId.trim().toLowerCase().replace(/_/g, "-");
-}
-
-function defaultLoginUrl(normalizedAccountId: string): string {
-	return `https://${normalizedAccountId}.app.netsuite.com`;
-}
-
-function maskSecret(secret: string): string {
-	if (secret.length <= 4) {
-		return "*".repeat(secret.length);
-	}
-	return `${secret.slice(0, 2)}${"*".repeat(secret.length - 4)}${secret.slice(-2)}`;
-}
-
-async function loadStore(): Promise<CredentialStore> {
-	try {
-		const raw = await fs.readFile(CREDENTIALS_FILE, "utf-8");
-		const parsed = JSON.parse(raw) as Partial<CredentialStore>;
-		if (
-			parsed &&
-			typeof parsed === "object" &&
-			parsed.accounts &&
-			typeof parsed.accounts === "object"
-		) {
-			return {
-				version: 1,
-				accounts: parsed.accounts,
-			};
-		}
-	} catch (err) {
-		const code = (err as NodeJS.ErrnoException).code;
-		if (code !== "ENOENT") {
-			throw err;
-		}
-	}
-	return { version: 1, accounts: {} };
-}
-
-async function saveStore(store: CredentialStore): Promise<void> {
-	const content = `${JSON.stringify(store, null, 2)}\n`;
-	await fs.writeFile(CREDENTIALS_FILE, content, {
-		encoding: "utf-8",
-		mode: 0o600,
-	});
-	await fs.chmod(CREDENTIALS_FILE, 0o600);
-}
 
 function parseOption(args: string[], flag: string): string | undefined {
 	const idx = args.indexOf(flag);
@@ -87,7 +30,7 @@ function hasFlag(args: string[], flag: string): boolean {
 
 function printUsage(): void {
 	console.log(`NetSuite Local Browser Credentials Tool
-Store file: ${CREDENTIALS_FILE} (gitignored, mode 0600)
+Store file: ${getCredentialsFilePath(projectRoot)} (gitignored, mode 0600)
 
 Usage:
   npm run creds -- set <accountId> <email> <password> [--url <loginUrl>]
@@ -113,22 +56,15 @@ async function handleSet(args: string[]): Promise<void> {
 	}
 
 	const [rawAccountId, email, password] = positional;
-	const normId = normalizeAccountId(rawAccountId);
 	const customUrl = parseOption(args, "--url");
-	const loginUrl = customUrl?.trim() || defaultLoginUrl(normId);
-
-	const store = await loadStore();
-	store.accounts[normId] = {
-		accountId: normId,
-		email: email.trim(),
+	const entry = await setCredential(projectRoot, {
+		accountId: rawAccountId,
+		email,
 		password,
-		loginUrl,
-		updatedAt: new Date().toISOString(),
-	};
-
-	await saveStore(store);
+		...(customUrl ? { loginUrl: customUrl } : {}),
+	});
 	console.log(
-		`Saved credentials for ${normId} (${email.trim()}) -> ${loginUrl}`,
+		`Saved credentials for ${entry.accountId} (${entry.email}) -> ${entry.loginUrl}`,
 	);
 }
 
@@ -140,10 +76,7 @@ async function handleGet(args: string[]): Promise<void> {
 		return;
 	}
 
-	const normId = normalizeAccountId(rawAccountId);
-	const store = await loadStore();
-	const entry = store.accounts[normId];
-
+	const entry = await getCredential(projectRoot, rawAccountId);
 	if (!entry) {
 		console.error(`No credentials found for account: ${rawAccountId}`);
 		process.exitCode = 1;
@@ -164,10 +97,7 @@ async function handleGet(args: string[]): Promise<void> {
 async function handleList(args: string[]): Promise<void> {
 	const showPassword = hasFlag(args, "--show-password");
 	const asJson = hasFlag(args, "--json");
-	const store = await loadStore();
-	const entries = Object.values(store.accounts).sort((a, b) =>
-		a.accountId.localeCompare(b.accountId),
-	);
+	const entries = await listCredentials(projectRoot);
 
 	if (asJson) {
 		const output = entries.map((entry) => ({
@@ -199,17 +129,14 @@ async function handleRemove(args: string[]): Promise<void> {
 		return;
 	}
 
-	const normId = normalizeAccountId(rawAccountId);
-	const store = await loadStore();
-	if (!store.accounts[normId]) {
+	const removed = await removeCredential(projectRoot, rawAccountId);
+	if (!removed) {
 		console.error(`No credentials found for account: ${rawAccountId}`);
 		process.exitCode = 1;
 		return;
 	}
 
-	delete store.accounts[normId];
-	await saveStore(store);
-	console.log(`Removed credentials for ${normId}`);
+	console.log(`Removed credentials for ${normalizeAccountId(rawAccountId)}`);
 }
 
 async function main(): Promise<void> {

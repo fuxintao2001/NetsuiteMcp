@@ -64,13 +64,14 @@
 To avoid repeatedly prompting for login credentials when using Antigravity's built-in `browser` subagent for NetSuite UI testing, account credentials are stored locally in a **gitignored** file:
 
 - **Store Path**: `.netsuite-credentials.local.json` (excluded from Git via `.gitignore`, file mode `0600`).
+- **MCP Tool**: `netsuite_get_browser_credentials` (`action`: `"get" | "list" | "set" | "remove"`, `accountId` optional for `"get"` — defaults to the active MCP server account).
 - **Management CLI**: `scripts/credentials.ts` (`npm run creds -- <command>`):
   - `npm run creds -- set <accountId> <email> <password> [--url <loginUrl>]`
   - `npm run creds -- get <accountId> [--json]` (normalizes `_` and `-`, e.g. `5848789_SB1` and `5848789-sb1` both resolve to `5848789-sb1`)
   - `npm run creds -- list [--show-password] [--json]`
   - `npm run creds -- remove <accountId>`
 - **Agent Browser-Testing Workflow**:
-  - Whenever the user asks to test a NetSuite account in Antigravity's built-in browser (`browser` subagent), **first** run `npm run creds -- get <accountId> --json` (or read `.netsuite-credentials.local.json`) to obtain the `loginUrl`, `email`, and `password`, and pass them directly to the `browser` subagent so the user does not have to enter the password manually.
+  - Whenever the user asks to test a NetSuite account in Antigravity's built-in browser (`browser` subagent), **first** call `netsuite_get_browser_credentials` (or `npm run creds -- get <accountId> --json`) to obtain `loginUrl`, `email`, and `password`, and pass them directly to the `browser` subagent so it can log in automatically without prompting the user.
   - **Security Mandate**: NEVER commit `.netsuite-credentials.local.json` or write plaintext passwords into any Git-tracked file (`AGENTS.md`, `rules/`, `src/`, `scripts/`, etc.).
 
 ---
